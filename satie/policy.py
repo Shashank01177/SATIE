@@ -1,15 +1,14 @@
 from collections import deque
 import numpy as np
 
+
 class AdaptivePolicy:
     """
-    Initial transparent heuristic policy.
-    It uses continuously available lightweight signals and their short-term trends.
+    Lightweight risk-scoring policy for continuous 1s telemetry buffering.
+    Evaluates normalized CPU, latency, packet loss, and short-term positive trends.
     """
-    def __init__(self, intervals=None):
-        self.intervals = intervals or {
-            "normal": 30, "watch": 10, "alert": 3, "critical": 1
-        }
+
+    def __init__(self):
         self.history = {}
 
     def decide(self, device_id, row):
@@ -31,19 +30,18 @@ class AdaptivePolicy:
         trend_score = np.clip((cpu_rise + latency_rise + loss_rise) / 3.0, 0, 1)
 
         risk = float(np.clip(
-            0.25*cpu_score + 0.30*latency_score + 0.25*loss_score + 0.20*trend_score,
-            0, 1
+            0.25 * cpu_score + 0.30 * latency_score + 0.25 * loss_score + 0.20 * trend_score,
+            0, 1,
         ))
         hist.append(current)
 
         if risk >= 0.75:
-            level, interval = "critical", self.intervals["critical"]
+            level = "critical"
         elif risk >= 0.50:
-            level, interval = "alert", self.intervals["alert"]
+            level = "alert"
         elif risk >= 0.25:
-            level, interval = "watch", self.intervals["watch"]
+            level = "watch"
         else:
-            level, interval = "normal", self.intervals["normal"]
+            level = "normal"
 
-        return {"risk_score": round(risk, 4), "risk_level": level,
-                "sampling_interval_s": int(interval)}
+        return {"risk_score": round(risk, 4), "risk_level": level}

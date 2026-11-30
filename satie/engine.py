@@ -18,7 +18,7 @@ def _event_windows(raw):
     return windows
 
 
-def _build_record(device_id, row, decision, retention_reason):
+def _build_record(device_id, row, decision, retention_reason, tx_interval_s):
     return {
         "time_s": row.time_s,
         "device_id": device_id,
@@ -27,21 +27,26 @@ def _build_record(device_id, row, decision, retention_reason):
         "packet_loss_pct": row.packet_loss_pct,
         "traffic_mbps": row.traffic_mbps,
         **decision,
+        "effective_tx_interval_s": int(tx_interval_s),
         "event_active": row.event_active,
         "retention_reason": retention_reason,
     }
 
 
-def run_experiment(raw_data, intervals=None, buffer_window_s=5):
+def run_experiment(raw_data, buffer_window_s=5, healthy_windows_per_tx=3):
     """
     Continuously buffer 1-second telemetry locally per device.
-    Every `buffer_window_s` seconds, if all buffered samples are normal, purge the
-    redundant samples and forward only 1 summary record to the main model.
-    If any risk (`watch`, `alert`, `critical`) is detected, flush the entire
-    buffered window so pre-problem and mid-window details are preserved.
+    - Each `buffer_window_s` (e.g. 5s) window is checked locally.
+    - If healthy (`normal`), redundant ticks are purged; 1 summary sample (the last
+      tick of the window) is transmitted every `healthy_windows_per_tx` healthy windows.
+    - If any risk (`watch`, `alert`, `critical`) occurs mid-window, the entire
+      current local buffer is flushed immediately (`buffer_flush_on_risk`) and live
+      1s telemetry streams (`risk_stream`) until the device returns to normal.
     """
-    policy = AdaptivePolicy(intervals)
+    policy = AdaptivePolicy()
     buffer_window_s = max(1, int(buffer_window_s))
+    healthy_windows_per_tx = max(1, int(healthy_windows_per_tx))
+    normal_tx_s = buffer_window_s * healthy_windows_per_tx
     raw = raw_data.sort_values(["device_id", "time_s"])
 
     samples = []
@@ -50,27 +55,34 @@ def run_experiment(raw_data, intervals=None, buffer_window_s=5):
 
     for device_id, group in raw.groupby("device_id", sort=True):
         buffer = []
+        healthy_streak = 0
+
         for row in group.itertuples(index=False):
             decision = policy.decide(device_id, row)
             is_elevated = decision["risk_level"] != "normal"
 
             if is_elevated:
-                # Flush any previously buffered normal ticks so pre-problem context is kept.
+                healthy_streak = 0
                 for buffered_rec in buffer:
                     buffered_rec["retention_reason"] = "buffer_flush_on_risk"
+                    buffered_rec["effective_tx_interval_s"] = 1
                     samples.append(buffered_rec)
                     flushed_pre_anomaly += 1
                 buffer.clear()
 
-                samples.append(_build_record(device_id, row, decision, "risk_stream"))
+                samples.append(_build_record(device_id, row, decision, "risk_stream", 1))
             else:
-                buffer.append(_build_record(device_id, row, decision, "buffered"))
+                buffer.append(_build_record(device_id, row, decision, "buffered", normal_tx_s))
                 if len(buffer) >= buffer_window_s:
-                    # Window is healthy: keep 1 summary sample and purge the rest.
-                    summary_rec = buffer[-1]
-                    summary_rec["retention_reason"] = "normal_summary"
-                    samples.append(summary_rec)
-                    discarded_normal += len(buffer) - 1
+                    healthy_streak += 1
+                    if healthy_streak >= healthy_windows_per_tx:
+                        summary_rec = buffer[-1]
+                        summary_rec["retention_reason"] = "normal_summary"
+                        samples.append(summary_rec)
+                        discarded_normal += len(buffer) - 1
+                        healthy_streak = 0
+                    else:
+                        discarded_normal += len(buffer)
                     buffer.clear()
 
         if buffer:
@@ -108,6 +120,8 @@ def run_experiment(raw_data, intervals=None, buffer_window_s=5):
     summary = {
         "devices": raw.device_id.nunique(),
         "buffer_window_s": buffer_window_s,
+        "healthy_windows_per_tx": healthy_windows_per_tx,
+        "effective_normal_tx_s": normal_tx_s,
         "fixed_samples": fixed_count,
         "buffered_total_samples": fixed_count,
         "adaptive_samples": adaptive_count,
